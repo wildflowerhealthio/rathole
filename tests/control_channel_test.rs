@@ -334,28 +334,22 @@ async fn control_channel_is_not_kept_after_its_token_is_replaced_mid_handshake()
     .parse()?;
     let service = config.server.unwrap().services.remove("echo").unwrap();
 
-    // A control channel refused at its auth is not up either
-    if let Ok(mut conn) = authenticate_across_a_change(ServerServiceChange::Add(service)).await? {
-        assert!(
-            is_closed(&mut conn).await,
-            "a control channel authenticated with the replaced token is up"
-        );
-    }
+    let mut conn = authenticate_across_a_change(ServerServiceChange::Add(service)).await?;
+    assert!(
+        is_closed(&mut conn).await,
+        "a control channel authenticated with the replaced token is up"
+    );
     Ok(())
 }
 
 #[tokio::test]
 async fn control_channel_is_not_kept_after_its_service_is_removed_mid_handshake() -> Result<()> {
     init();
-    // A control channel refused at its auth is not up either
-    if let Ok(mut conn) =
-        authenticate_across_a_change(ServerServiceChange::Delete("echo".into())).await?
-    {
-        assert!(
-            is_closed(&mut conn).await,
-            "a control channel of the removed service is up"
-        );
-    }
+    let mut conn = authenticate_across_a_change(ServerServiceChange::Delete("echo".into())).await?;
+    assert!(
+        is_closed(&mut conn).await,
+        "a control channel of the removed service is up"
+    );
     Ok(())
 }
 
@@ -434,8 +428,8 @@ async fn authenticate_control_channel(
 // Run a server with the single TCP service `echo`, whose token is `token`.
 // Then, while a control channel of `echo` is between its hello and its auth,
 // apply `change`, and authenticate the control channel with `token`. Returns
-// the control channel, or how its auth failed
-async fn authenticate_across_a_change(change: ServerServiceChange) -> Result<Result<TcpStream>> {
+// the control channel once the server acknowledges its auth
+async fn authenticate_across_a_change(change: ServerServiceChange) -> Result<TcpStream> {
     let server_addr = free_addr().await?;
     let config: Config = format!(
         r#"
@@ -460,18 +454,49 @@ async fn authenticate_across_a_change(change: ServerServiceChange) -> Result<Res
         time::sleep(Duration::from_millis(10)).await;
     }
 
-    // The server looks the service up right after answering the hello, and
-    // applies a change as soon as it is sent; the pauses let each happen
+    // The server looks the service up right after answering the hello; the
+    // pause lets it happen
     let (mut conn, nonce) = say_control_channel_hello(&server_addr, "echo").await?;
     time::sleep(Duration::from_millis(200)).await;
+    let applied = time::timeout(Duration::from_secs(3), async {
+        loop {
+            if is_applied(&server_addr, &change).await? {
+                return Ok::<(), anyhow::Error>(());
+            }
+            time::sleep(Duration::from_millis(10)).await;
+        }
+    });
     config_change_tx
-        .send(ConfigChange::ServerChange(change))
+        .send(ConfigChange::ServerChange(change.clone()))
         .await?;
-    time::sleep(Duration::from_millis(200)).await;
+    applied.await??;
 
-    Ok(authenticate_control_channel(&mut conn, &nonce, "token")
-        .await
-        .map(|_| conn))
+    match authenticate_control_channel(&mut conn, &nonce, "token").await {
+        Ok(_) => Ok(conn),
+        Err(e) => bail!("The lookup came after the change: {:#}", e),
+    }
+}
+
+// Whether a fresh control channel of `echo` on the server at `addr` sees
+// `change` applied
+async fn is_applied(addr: &str, change: &ServerServiceChange) -> Result<bool> {
+    let (mut conn, nonce) = say_control_channel_hello(addr, "echo").await?;
+    match change {
+        // The new token is accepted
+        ServerServiceChange::Add(service) => {
+            let token = service.token.as_deref().unwrap();
+            Ok(authenticate_control_channel(&mut conn, &nonce, token)
+                .await
+                .is_ok())
+        }
+        // The service is refused without waiting for the auth
+        ServerServiceChange::Delete(_) => {
+            let mut buf = vec![0u8; bincode::serialized_size(&0u32)? as usize];
+            let read = time::timeout(Duration::from_millis(100), conn.read_exact(&mut buf)).await;
+            Ok(matches!(read, Ok(Ok(_)))
+                && matches!(bincode::deserialize(&buf)?, Ack::ServiceNotExist))
+        }
+    }
 }
 
 // Whether the control channel `conn` is closed by the server before it asks
