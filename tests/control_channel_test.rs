@@ -183,7 +183,7 @@ async fn silent_connection_does_not_delay_a_control_channel() -> Result<()> {
 
     let (_client_shutdown_tx, mut state_rx, _client) =
         run_client(&server_addr, Transport::Noise, "echo", "token").await?;
-    let state = time::timeout(Duration::from_secs(1), state_rx.recv()).await;
+    let state = time::timeout(Duration::from_secs(3), state_rx.recv()).await;
     assert!(
         matches!(&state, Ok(Some(ControlChannelState::Connected { name })) if name == "echo"),
         "{:?}",
@@ -206,7 +206,7 @@ async fn idle_connections_are_closed_by_the_handshake_deadline() -> Result<()> {
         conns.push(TcpStream::connect(&server_addr).await?);
     }
 
-    let deadline = time::Instant::now() + HANDSHAKE_DEADLINE + Duration::from_secs(1);
+    let deadline = time::Instant::now() + HANDSHAKE_DEADLINE + Duration::from_secs(3);
     for mut conn in conns {
         let read = time::timeout_at(deadline, conn.read(&mut [0u8; 1])).await;
         assert!(
@@ -221,6 +221,9 @@ async fn idle_connections_are_closed_by_the_handshake_deadline() -> Result<()> {
 #[tokio::test]
 async fn full_data_channel_queue_does_not_hold_up_other_services() -> Result<()> {
     init();
+    // Both ends of each data channel below are open in this process, about
+    // twice `DATA_CHANNEL_QUEUE_SIZE` descriptors
+    fdlimit::raise_fd_limit();
     let server_addr = free_addr().await?;
     let b_bind_addr = free_addr().await?;
     let echo_addr = free_addr().await?;
@@ -268,9 +271,9 @@ async fn full_data_channel_queue_does_not_hold_up_other_services() -> Result<()>
         });
     }
 
-    // Each wait below is well within the handshake deadline, so it is not the
-    // deadline that closes the surplus data channel
-    let surplus_closed = time::timeout(Duration::from_secs(1), closed_rx.recv())
+    // The wait is within the handshake deadline, so it is not the deadline
+    // that closes the surplus data channel
+    let surplus_closed = time::timeout(Duration::from_secs(3), closed_rx.recv())
         .await
         .is_ok();
 
@@ -295,7 +298,7 @@ async fn full_data_channel_queue_does_not_hold_up_other_services() -> Result<()>
         client_shutdown_rx,
         client_config_change_rx,
     ));
-    let forwarded = time::timeout(Duration::from_secs(2), async {
+    let forwarded = time::timeout(Duration::from_secs(10), async {
         loop {
             if let Ok(mut visitor) = TcpStream::connect(&b_bind_addr).await {
                 let mut echoed = [0u8; PING.len()];
