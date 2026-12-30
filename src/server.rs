@@ -19,7 +19,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{self, copy_bidirectional, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
-use tokio::sync::{broadcast, mpsc, RwLock};
+use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::{broadcast, mpsc, RwLock, Semaphore};
 use tokio::time;
 use tracing::{debug, error, info, info_span, instrument, warn, Instrument, Span};
 
@@ -36,7 +37,8 @@ type Nonce = protocol::Digest; // Also called `session_key`
 const TCP_POOL_SIZE: usize = 8; // The number of cached connections for TCP servies
 const UDP_POOL_SIZE: usize = 2; // The number of cached connections for UDP services
 const CHAN_SIZE: usize = 2048; // The capacity of various chans
-const HANDSHAKE_TIMEOUT: u64 = 5; // Timeout for transport handshake
+const HANDSHAKE_TIMEOUT: u64 = 5; // Timeout for transport handshake, hello and auth
+const MAX_HANDSHAKING_CONNECTIONS: usize = 1024; // The number of connections handshaking at once
 
 /// A change in the services run by `run_server_with_visitor_queue`
 #[derive(Debug)]
@@ -215,6 +217,11 @@ impl<T: 'static + Transport> Server<T> {
             ..Default::default()
         };
 
+        // Bound the connections that are handshaking at once
+        let handshakes = Arc::new(Semaphore::new(MAX_HANDSHAKING_CONNECTIONS));
+        let mut handshakes_saturated = false;
+        let mut handshakes_refused: usize = 0;
+
         // Wait for connections and shutdown signals
         let mut update_closed = false;
         loop {
@@ -243,29 +250,52 @@ impl<T: 'static + Transport> Server<T> {
                         Ok((conn, addr)) => {
                             backoff.reset();
 
-                            // Do transport handshake with a timeout
-                            match time::timeout(Duration::from_secs(HANDSHAKE_TIMEOUT), self.transport.handshake(conn)).await {
-                                Ok(conn) => {
-                                    match conn.with_context(|| "Failed to do transport handshake") {
-                                        Ok(conn) => {
-                                            let services = self.services.clone();
-                                            let control_channels = self.control_channels.clone();
-                                            let server_config = self.config.clone();
-                                            let event_tx = self.service_event_tx.clone();
-                                            tokio::spawn(async move {
-                                                if let Err(err) = handle_connection(conn, services, control_channels, server_config, event_tx).await {
-                                                    error!("{:#}", err);
-                                                }
-                                            }.instrument(info_span!("connection", %addr)));
-                                        }, Err(e) => {
-                                            error!("{:#}", e);
-                                        }
+                            // Close the connection if too many others are handshaking,
+                            // logging once when the bound is reached, and once when at
+                            // most half of it is in use again
+                            let permit = match handshakes.clone().try_acquire_owned() {
+                                Ok(permit) => {
+                                    if handshakes_saturated && handshakes.available_permits() >= MAX_HANDSHAKING_CONNECTIONS / 2 {
+                                        info!("Connections handshaking are under half the bound again. Closed {} connections meanwhile", handshakes_refused);
+                                        handshakes_saturated = false;
+                                        handshakes_refused = 0;
                                     }
-                                },
-                                Err(e) => {
-                                    error!("Transport handshake timeout: {}", e);
+                                    permit
                                 }
-                            }
+                                Err(_) => {
+                                    if !handshakes_saturated {
+                                        handshakes_saturated = true;
+                                        warn!("Too many connections handshaking. Closing new connections until some finish");
+                                    }
+                                    handshakes_refused += 1;
+                                    debug!("Closing the connection from {}", addr);
+                                    continue;
+                                }
+                            };
+
+                            // Do the transport handshake, the hello and, for a control
+                            // channel, the auth, under a deadline
+                            let transport = self.transport.clone();
+                            let services = self.services.clone();
+                            let control_channels = self.control_channels.clone();
+                            let server_config = self.config.clone();
+                            let event_tx = self.service_event_tx.clone();
+                            tokio::spawn(async move {
+                                let _permit = permit;
+                                let handshake = async {
+                                    match transport.handshake(conn).await {
+                                        Ok(conn) => {
+                                            if let Err(err) = handle_connection(conn, services, control_channels, server_config, event_tx).await {
+                                                debug!("{:#}", err);
+                                            }
+                                        }
+                                        Err(err) => debug!("Failed to do transport handshake: {:#}", err),
+                                    }
+                                };
+                                if time::timeout(Duration::from_secs(HANDSHAKE_TIMEOUT), handshake).await.is_err() {
+                                    debug!("Handshake timeout");
+                                }
+                            }.instrument(info_span!("connection", %addr)));
                         }
                     }
                 },
@@ -349,7 +379,7 @@ async fn do_control_channel_handshake<T: 'static + Transport>(
     server_config: Arc<ServerConfig>,
     service_event_tx: mpsc::UnboundedSender<ServerServiceEvent>,
 ) -> Result<()> {
-    info!("Try to handshake a control channel");
+    debug!("Try to handshake a control channel");
 
     T::hint(&conn, SocketOpts::for_control_channel());
 
@@ -367,15 +397,15 @@ async fn do_control_channel_handshake<T: 'static + Transport>(
     conn.flush().await?;
 
     // Lookup the service
-    let service_config = match services.read().await.get(&service_digest) {
+    let service_config = services.read().await.get(&service_digest).cloned();
+    let service_config = match service_config {
         Some(v) => v,
         None => {
             conn.write_all(&bincode::serialize(&Ack::ServiceNotExist).unwrap())
                 .await?;
             bail!("No such a service {}", hex::encode(service_digest));
         }
-    }
-    .to_owned();
+    };
 
     let service_name = &service_config.name;
 
@@ -398,7 +428,19 @@ async fn do_control_channel_handshake<T: 'static + Transport>(
         );
         bail!("Service {} failed the authentication", service_name);
     } else {
+        // Send ack
+        conn.write_all(&bincode::serialize(&Ack::Ok).unwrap())
+            .await?;
+        conn.flush().await?;
+
+        // Store the control channel only if its service is still configured as
+        // it was looked up, with the token it authenticated with. The locks are
+        // taken in the order `handle_hot_reload` takes them
+        let services = services.read().await;
         let mut h = control_channels.write().await;
+        if services.get(&service_digest) != Some(&service_config) {
+            bail!("Service {} changed during the handshake", service_name);
+        }
 
         // If there's already a control channel for the service, then drop the old one.
         // Because a control channel doesn't report back when it's dead,
@@ -410,11 +452,6 @@ async fn do_control_channel_handshake<T: 'static + Transport>(
                 service_name
             );
         }
-
-        // Send ack
-        conn.write_all(&bincode::serialize(&Ack::Ok).unwrap())
-            .await?;
-        conn.flush().await?;
 
         info!(service = %service_config.name, "Control channel established");
         let handle = ControlChannelHandle::new(
@@ -439,23 +476,27 @@ async fn do_data_channel_handshake<T: 'static + Transport>(
     debug!("Try to handshake a data channel");
 
     // Validate
-    let control_channels_guard = control_channels.read().await;
-    match control_channels_guard.get2(&nonce) {
+    let data_ch_tx = match control_channels.read().await.get2(&nonce) {
         Some(handle) => {
             T::hint(&conn, SocketOpts::from_server_cfg(&handle.service));
-
-            // Send the data channel to the corresponding control channel
-            handle
-                .data_ch_tx
-                .send(conn)
-                .await
-                .with_context(|| "Data channel for a stale control channel")?;
+            handle.data_ch_tx.clone()
         }
         None => {
-            warn!("Data channel has incorrect nonce");
+            debug!("Data channel has incorrect nonce");
+            return Ok(());
         }
+    };
+
+    // Send the data channel to the corresponding control channel. If its
+    // queue is full, close the data channel instead of waiting for room
+    match data_ch_tx.try_send(conn) {
+        Ok(()) => Ok(()),
+        Err(TrySendError::Full(_)) => {
+            debug!("Too many data channels queued. Closing the data channel");
+            Ok(())
+        }
+        Err(TrySendError::Closed(_)) => bail!("Data channel for a stale control channel"),
     }
-    Ok(())
 }
 
 pub struct ControlChannelHandle<T: Transport> {
