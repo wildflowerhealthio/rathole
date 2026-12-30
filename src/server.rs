@@ -412,7 +412,15 @@ async fn do_control_channel_handshake<T: 'static + Transport>(
             .await?;
         conn.flush().await?;
 
+        // Store the control channel only if its service still has the token it
+        // authenticated with. The locks are taken in the order
+        // `handle_hot_reload` takes them
+        let services = services.read().await;
         let mut h = control_channels.write().await;
+        let token = services.get(&service_digest).map(|s| &s.token);
+        if token != Some(&service_config.token) {
+            bail!("Service {} changed during the handshake", service_name);
+        }
 
         // If there's already a control channel for the service, then drop the old one.
         // Because a control channel doesn't report back when it's dead,

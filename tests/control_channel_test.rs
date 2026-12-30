@@ -2,7 +2,9 @@
 
 use anyhow::{bail, Result};
 use common::PING;
-use rathole::{Config, ControlChannelError, ControlChannelState};
+use rathole::{
+    Config, ConfigChange, ControlChannelError, ControlChannelState, ServerServiceChange,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -315,6 +317,45 @@ async fn full_data_channel_queue_does_not_hold_up_other_services() -> Result<()>
     Ok(())
 }
 
+#[tokio::test]
+async fn control_channel_is_not_kept_after_its_token_is_replaced_mid_handshake() -> Result<()> {
+    init();
+    let config: Config = r#"
+        [server]
+        bind_addr = "127.0.0.1:1"
+
+        [server.services.echo]
+        token = "new_token"
+        bind_addr = "127.0.0.1:1"
+        "#
+    .parse()?;
+    let service = config.server.unwrap().services.remove("echo").unwrap();
+
+    // A control channel refused at its auth is not up either
+    if let Ok(mut conn) = authenticate_across_a_change(ServerServiceChange::Add(service)).await? {
+        assert!(
+            is_closed(&mut conn).await,
+            "a control channel authenticated with the replaced token is up"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn control_channel_is_not_kept_after_its_service_is_removed_mid_handshake() -> Result<()> {
+    init();
+    // A control channel refused at its auth is not up either
+    if let Ok(mut conn) =
+        authenticate_across_a_change(ServerServiceChange::Delete("echo".into())).await?
+    {
+        assert!(
+            is_closed(&mut conn).await,
+            "a control channel of the removed service is up"
+        );
+    }
+    Ok(())
+}
+
 // The protocol's messages as they go over the wire, for a client that speaks
 // it by hand
 const PROTO_VERSION: u8 = 1;
@@ -348,26 +389,93 @@ async fn connect_control_channel(
     name: &str,
     token: &str,
 ) -> Result<(TcpStream, Digest)> {
+    let (mut conn, nonce) = say_control_channel_hello(addr, name).await?;
+    let session_key = authenticate_control_channel(&mut conn, &nonce, token).await?;
+    Ok((conn, session_key))
+}
+
+// Say the hello of a control channel of the service `name` on the server at
+// `addr` as a client does, with the nonce the server answers
+async fn say_control_channel_hello(addr: &str, name: &str) -> Result<(TcpStream, Digest)> {
     let mut conn = TcpStream::connect(addr).await?;
     let hello = Hello::ControlChannelHello(PROTO_VERSION, digest(name.as_bytes()));
     conn.write_all(&bincode::serialize(&hello)?).await?;
 
     let mut buf = vec![0u8; bincode::serialized_size(&hello)? as usize];
     conn.read_exact(&mut buf).await?;
-    let nonce = match bincode::deserialize(&buf)? {
-        Hello::ControlChannelHello(_, nonce) => nonce,
+    match bincode::deserialize(&buf)? {
+        Hello::ControlChannelHello(_, nonce) => Ok((conn, nonce)),
         hello => bail!("Unexpected {:?}", hello),
-    };
+    }
+}
 
-    let session_key = digest(&[token.as_bytes(), &nonce].concat());
+// Authenticate the control channel `conn` that said hello and was answered
+// `nonce`, with `token`, as a client does, returning its session key once the
+// server acknowledges it
+async fn authenticate_control_channel(
+    conn: &mut TcpStream,
+    nonce: &Digest,
+    token: &str,
+) -> Result<Digest> {
+    let session_key = digest(&[token.as_bytes(), nonce].concat());
     conn.write_all(&bincode::serialize(&Auth(session_key))?)
         .await?;
     let mut buf = vec![0u8; bincode::serialized_size(&0u32)? as usize];
     conn.read_exact(&mut buf).await?;
     match bincode::deserialize(&buf)? {
-        Ack::Ok => Ok((conn, session_key)),
+        Ack::Ok => Ok(session_key),
         ack => bail!("Unexpected {:?}", ack),
     }
+}
+
+// Run a server with the single TCP service `echo`, whose token is `token`.
+// Then, while a control channel of `echo` is between its hello and its auth,
+// apply `change`, and authenticate the control channel with `token`. Returns
+// the control channel, or how its auth failed
+async fn authenticate_across_a_change(change: ServerServiceChange) -> Result<Result<TcpStream>> {
+    let server_addr = free_addr().await?;
+    let config: Config = format!(
+        r#"
+        [server]
+        bind_addr = "{server_addr}"
+
+        [server.services.echo]
+        token = "token"
+        bind_addr = "{bind_addr}"
+        "#,
+        bind_addr = free_addr().await?,
+    )
+    .parse()?;
+    let (_server_shutdown_tx, server_shutdown_rx) = broadcast::channel(1);
+    let (config_change_tx, config_change_rx) = mpsc::channel(1);
+    tokio::spawn(rathole::run_server(
+        config,
+        server_shutdown_rx,
+        config_change_rx,
+    ));
+    while TcpStream::connect(&server_addr).await.is_err() {
+        time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // The server looks the service up right after answering the hello, and
+    // applies a change as soon as it is sent; the pauses let each happen
+    let (mut conn, nonce) = say_control_channel_hello(&server_addr, "echo").await?;
+    time::sleep(Duration::from_millis(200)).await;
+    config_change_tx
+        .send(ConfigChange::ServerChange(change))
+        .await?;
+    time::sleep(Duration::from_millis(200)).await;
+
+    Ok(authenticate_control_channel(&mut conn, &nonce, "token")
+        .await
+        .map(|_| conn))
+}
+
+// Whether the control channel `conn` is closed by the server before it asks
+// for a data channel or sends a heartbeat
+async fn is_closed(conn: &mut TcpStream) -> bool {
+    let read = time::timeout(Duration::from_secs(3), conn.read(&mut [0u8; 1])).await;
+    matches!(read, Ok(Ok(0)) | Ok(Err(_)))
 }
 
 // The transport between the server and its clients
