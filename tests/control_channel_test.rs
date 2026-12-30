@@ -1,12 +1,15 @@
 #![cfg(all(feature = "client", feature = "server"))]
 
-use anyhow::Result;
+use anyhow::{bail, Result};
+use common::PING;
 use rathole::{Config, ControlChannelError, ControlChannelState};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::{
-    io::AsyncReadExt,
+    io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     sync::{broadcast, mpsc},
     task::JoinHandle,
@@ -14,10 +17,15 @@ use tokio::{
 };
 use tracing_subscriber::EnvFilter;
 
+#[allow(dead_code)]
+mod common;
+
 // Long enough for a control channel to connect, fail and be reported
 const STATE_TIMEOUT: Duration = Duration::from_secs(5);
 // The server's `HANDSHAKE_TIMEOUT`
 const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(5);
+// The server's `CHAN_SIZE * 2`, the data channels a control channel queues
+const DATA_CHANNEL_QUEUE_SIZE: usize = 4096;
 
 fn init() {
     let level = "info";
@@ -206,6 +214,160 @@ async fn idle_connections_are_closed_by_the_handshake_deadline() -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn full_data_channel_queue_does_not_hold_up_other_services() -> Result<()> {
+    init();
+    let server_addr = free_addr().await?;
+    let b_bind_addr = free_addr().await?;
+    let echo_addr = free_addr().await?;
+    let config: Config = format!(
+        r#"
+        [server]
+        bind_addr = "{server_addr}"
+
+        [server.services.a]
+        token = "a_token"
+        bind_addr = "{a_bind_addr}"
+
+        [server.services.b]
+        token = "b_token"
+        bind_addr = "{b_bind_addr}"
+        "#,
+        a_bind_addr = free_addr().await?,
+    )
+    .parse()?;
+    let (_server_shutdown_tx, server_shutdown_rx) = broadcast::channel(1);
+    let (_server_config_change_tx, server_config_change_rx) = mpsc::channel(1);
+    tokio::spawn(rathole::run_server(
+        config,
+        server_shutdown_rx,
+        server_config_change_rx,
+    ));
+    while TcpStream::connect(&server_addr).await.is_err() {
+        time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Service a has no visitors, and fills its data-channel queue with one
+    // data channel over
+    let (_a_control_channel, session_key) =
+        connect_control_channel(&server_addr, "a", "a_token").await?;
+    let data_channel_hello =
+        bincode::serialize(&Hello::DataChannelHello(PROTO_VERSION, session_key))?;
+    let (closed_tx, mut closed_rx) = mpsc::unbounded_channel();
+    for _ in 0..DATA_CHANNEL_QUEUE_SIZE + 1 {
+        let mut conn = TcpStream::connect(&server_addr).await?;
+        conn.write_all(&data_channel_hello).await?;
+        let closed_tx = closed_tx.clone();
+        tokio::spawn(async move {
+            let _ = conn.read(&mut [0u8; 1]).await;
+            let _ = closed_tx.send(());
+        });
+    }
+
+    // Each wait below is well within the handshake deadline, so it is not the
+    // deadline that closes the surplus data channel
+    let surplus_closed = time::timeout(Duration::from_secs(1), closed_rx.recv())
+        .await
+        .is_ok();
+
+    // Service b still connects, and its visitors are forwarded to its echo
+    // server
+    tokio::spawn(common::tcp::echo_server(echo_addr.clone()));
+    let config: Config = format!(
+        r#"
+        [client]
+        remote_addr = "{server_addr}"
+
+        [client.services.b]
+        token = "b_token"
+        local_addr = "{echo_addr}"
+        "#,
+    )
+    .parse()?;
+    let (_client_shutdown_tx, client_shutdown_rx) = broadcast::channel(1);
+    let (_client_config_change_tx, client_config_change_rx) = mpsc::channel(1);
+    tokio::spawn(rathole::run_client(
+        config,
+        client_shutdown_rx,
+        client_config_change_rx,
+    ));
+    let forwarded = time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(mut visitor) = TcpStream::connect(&b_bind_addr).await {
+                let mut echoed = [0u8; PING.len()];
+                if visitor.write_all(PING.as_bytes()).await.is_ok()
+                    && visitor.read_exact(&mut echoed).await.is_ok()
+                    && echoed == PING.as_bytes()
+                {
+                    break;
+                }
+            }
+            time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .is_ok();
+
+    assert!(forwarded, "no visitor of b was forwarded");
+    assert!(surplus_closed, "the surplus data channel was not closed");
+    Ok(())
+}
+
+// The protocol's messages as they go over the wire, for a client that speaks
+// it by hand
+const PROTO_VERSION: u8 = 1;
+type Digest = [u8; 32];
+
+#[derive(Serialize, Deserialize, Debug)]
+enum Hello {
+    ControlChannelHello(u8, Digest),
+    DataChannelHello(u8, Digest),
+}
+
+#[derive(Serialize)]
+struct Auth(Digest);
+
+#[allow(dead_code)]
+#[derive(Deserialize, Debug)]
+enum Ack {
+    Ok,
+    ServiceNotExist,
+    AuthFailed,
+}
+
+fn digest(data: &[u8]) -> Digest {
+    Sha256::digest(data).into()
+}
+
+// Establish a control channel of the service `name` on the server at `addr`
+// as a client does, with its session key
+async fn connect_control_channel(
+    addr: &str,
+    name: &str,
+    token: &str,
+) -> Result<(TcpStream, Digest)> {
+    let mut conn = TcpStream::connect(addr).await?;
+    let hello = Hello::ControlChannelHello(PROTO_VERSION, digest(name.as_bytes()));
+    conn.write_all(&bincode::serialize(&hello)?).await?;
+
+    let mut buf = vec![0u8; bincode::serialized_size(&hello)? as usize];
+    conn.read_exact(&mut buf).await?;
+    let nonce = match bincode::deserialize(&buf)? {
+        Hello::ControlChannelHello(_, nonce) => nonce,
+        hello => bail!("Unexpected {:?}", hello),
+    };
+
+    let session_key = digest(&[token.as_bytes(), &nonce].concat());
+    conn.write_all(&bincode::serialize(&Auth(session_key))?)
+        .await?;
+    let mut buf = vec![0u8; bincode::serialized_size(&0u32)? as usize];
+    conn.read_exact(&mut buf).await?;
+    match bincode::deserialize(&buf)? {
+        Ack::Ok => Ok((conn, session_key)),
+        ack => bail!("Unexpected {:?}", ack),
+    }
 }
 
 // The transport between the server and its clients

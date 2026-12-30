@@ -19,6 +19,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{self, copy_bidirectional, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{broadcast, mpsc, RwLock, Semaphore};
 use tokio::time;
 use tracing::{debug, error, info, info_span, instrument, warn, Instrument, Span};
@@ -447,23 +448,27 @@ async fn do_data_channel_handshake<T: 'static + Transport>(
     debug!("Try to handshake a data channel");
 
     // Validate
-    let control_channels_guard = control_channels.read().await;
-    match control_channels_guard.get2(&nonce) {
+    let data_ch_tx = match control_channels.read().await.get2(&nonce) {
         Some(handle) => {
             T::hint(&conn, SocketOpts::from_server_cfg(&handle.service));
-
-            // Send the data channel to the corresponding control channel
-            handle
-                .data_ch_tx
-                .send(conn)
-                .await
-                .with_context(|| "Data channel for a stale control channel")?;
+            handle.data_ch_tx.clone()
         }
         None => {
             warn!("Data channel has incorrect nonce");
+            return Ok(());
         }
+    };
+
+    // Send the data channel to the corresponding control channel. If its
+    // queue is full, close the data channel instead of waiting for room
+    match data_ch_tx.try_send(conn) {
+        Ok(()) => Ok(()),
+        Err(TrySendError::Full(_)) => {
+            warn!("Too many data channels queued. Closing the data channel");
+            Ok(())
+        }
+        Err(TrySendError::Closed(_)) => bail!("Data channel for a stale control channel"),
     }
-    Ok(())
 }
 
 pub struct ControlChannelHandle<T: Transport> {
