@@ -219,6 +219,7 @@ impl<T: 'static + Transport> Server<T> {
 
         // Bound the connections that are handshaking at once
         let handshakes = Arc::new(Semaphore::new(MAX_HANDSHAKING_CONNECTIONS));
+        let mut handshakes_saturated = false;
 
         // Wait for connections and shutdown signals
         let mut update_closed = false;
@@ -248,16 +249,28 @@ impl<T: 'static + Transport> Server<T> {
                         Ok((conn, addr)) => {
                             backoff.reset();
 
-                            // Close the connection if too many others are handshaking
+                            // Close the connection if too many others are handshaking,
+                            // logging once each time the bound is reached and cleared
                             let permit = match handshakes.clone().try_acquire_owned() {
-                                Ok(permit) => permit,
+                                Ok(permit) => {
+                                    if handshakes_saturated {
+                                        handshakes_saturated = false;
+                                        info!("Connections handshaking are under the bound again");
+                                    }
+                                    permit
+                                }
                                 Err(_) => {
-                                    warn!("Too many connections handshaking. Closing the connection from {}", addr);
+                                    if !handshakes_saturated {
+                                        handshakes_saturated = true;
+                                        warn!("Too many connections handshaking. Closing new connections until some finish");
+                                    }
+                                    debug!("Closing the connection from {}", addr);
                                     continue;
                                 }
                             };
 
-                            // Do transport handshake and the hello, with a timeout
+                            // Do the transport handshake, the hello and, for a control
+                            // channel, the auth, under a deadline
                             let transport = self.transport.clone();
                             let services = self.services.clone();
                             let control_channels = self.control_channels.clone();
@@ -266,13 +279,17 @@ impl<T: 'static + Transport> Server<T> {
                             tokio::spawn(async move {
                                 let _permit = permit;
                                 let handshake = async {
-                                    let conn = transport.handshake(conn).await.with_context(|| "Failed to do transport handshake")?;
-                                    handle_connection(conn, services, control_channels, server_config, event_tx).await
+                                    match transport.handshake(conn).await {
+                                        Ok(conn) => {
+                                            if let Err(err) = handle_connection(conn, services, control_channels, server_config, event_tx).await {
+                                                error!("{:#}", err);
+                                            }
+                                        }
+                                        Err(err) => debug!("Failed to do transport handshake: {:#}", err),
+                                    }
                                 };
-                                match time::timeout(Duration::from_secs(HANDSHAKE_TIMEOUT), handshake).await {
-                                    Ok(Ok(())) => {}
-                                    Ok(Err(err)) => error!("{:#}", err),
-                                    Err(e) => error!("Handshake timeout: {}", e),
+                                if time::timeout(Duration::from_secs(HANDSHAKE_TIMEOUT), handshake).await.is_err() {
+                                    debug!("Handshake timeout");
                                 }
                             }.instrument(info_span!("connection", %addr)));
                         }
