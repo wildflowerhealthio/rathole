@@ -220,6 +220,7 @@ impl<T: 'static + Transport> Server<T> {
         // Bound the connections that are handshaking at once
         let handshakes = Arc::new(Semaphore::new(MAX_HANDSHAKING_CONNECTIONS));
         let mut handshakes_saturated = false;
+        let mut handshakes_refused: usize = 0;
 
         // Wait for connections and shutdown signals
         let mut update_closed = false;
@@ -250,12 +251,14 @@ impl<T: 'static + Transport> Server<T> {
                             backoff.reset();
 
                             // Close the connection if too many others are handshaking,
-                            // logging once each time the bound is reached and cleared
+                            // logging once when the bound is reached, and once when at
+                            // most half of it is in use again
                             let permit = match handshakes.clone().try_acquire_owned() {
                                 Ok(permit) => {
-                                    if handshakes_saturated {
+                                    if handshakes_saturated && handshakes.available_permits() >= MAX_HANDSHAKING_CONNECTIONS / 2 {
+                                        info!("Connections handshaking are under half the bound again. Closed {} connections meanwhile", handshakes_refused);
                                         handshakes_saturated = false;
-                                        info!("Connections handshaking are under the bound again");
+                                        handshakes_refused = 0;
                                     }
                                     permit
                                 }
@@ -264,6 +267,7 @@ impl<T: 'static + Transport> Server<T> {
                                         handshakes_saturated = true;
                                         warn!("Too many connections handshaking. Closing new connections until some finish");
                                     }
+                                    handshakes_refused += 1;
                                     debug!("Closing the connection from {}", addr);
                                     continue;
                                 }
@@ -282,7 +286,7 @@ impl<T: 'static + Transport> Server<T> {
                                     match transport.handshake(conn).await {
                                         Ok(conn) => {
                                             if let Err(err) = handle_connection(conn, services, control_channels, server_config, event_tx).await {
-                                                error!("{:#}", err);
+                                                debug!("{:#}", err);
                                             }
                                         }
                                         Err(err) => debug!("Failed to do transport handshake: {:#}", err),
@@ -375,7 +379,7 @@ async fn do_control_channel_handshake<T: 'static + Transport>(
     server_config: Arc<ServerConfig>,
     service_event_tx: mpsc::UnboundedSender<ServerServiceEvent>,
 ) -> Result<()> {
-    info!("Try to handshake a control channel");
+    debug!("Try to handshake a control channel");
 
     T::hint(&conn, SocketOpts::for_control_channel());
 
@@ -479,7 +483,7 @@ async fn do_data_channel_handshake<T: 'static + Transport>(
             handle.data_ch_tx.clone()
         }
         None => {
-            warn!("Data channel has incorrect nonce");
+            debug!("Data channel has incorrect nonce");
             return Ok(());
         }
     };
@@ -489,7 +493,7 @@ async fn do_data_channel_handshake<T: 'static + Transport>(
     match data_ch_tx.try_send(conn) {
         Ok(()) => Ok(()),
         Err(TrySendError::Full(_)) => {
-            warn!("Too many data channels queued. Closing the data channel");
+            debug!("Too many data channels queued. Closing the data channel");
             Ok(())
         }
         Err(TrySendError::Closed(_)) => bail!("Data channel for a stale control channel"),
