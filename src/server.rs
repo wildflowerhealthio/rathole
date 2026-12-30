@@ -376,15 +376,15 @@ async fn do_control_channel_handshake<T: 'static + Transport>(
     conn.flush().await?;
 
     // Lookup the service
-    let service_config = match services.read().await.get(&service_digest) {
+    let service_config = services.read().await.get(&service_digest).cloned();
+    let service_config = match service_config {
         Some(v) => v,
         None => {
             conn.write_all(&bincode::serialize(&Ack::ServiceNotExist).unwrap())
                 .await?;
             bail!("No such a service {}", hex::encode(service_digest));
         }
-    }
-    .to_owned();
+    };
 
     let service_name = &service_config.name;
 
@@ -407,6 +407,11 @@ async fn do_control_channel_handshake<T: 'static + Transport>(
         );
         bail!("Service {} failed the authentication", service_name);
     } else {
+        // Send ack
+        conn.write_all(&bincode::serialize(&Ack::Ok).unwrap())
+            .await?;
+        conn.flush().await?;
+
         let mut h = control_channels.write().await;
 
         // If there's already a control channel for the service, then drop the old one.
@@ -419,11 +424,6 @@ async fn do_control_channel_handshake<T: 'static + Transport>(
                 service_name
             );
         }
-
-        // Send ack
-        conn.write_all(&bincode::serialize(&Ack::Ok).unwrap())
-            .await?;
-        conn.flush().await?;
 
         info!(service = %service_config.name, "Control channel established");
         let handle = ControlChannelHandle::new(
