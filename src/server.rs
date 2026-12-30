@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{self, copy_bidirectional, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
-use tokio::sync::{broadcast, mpsc, RwLock};
+use tokio::sync::{broadcast, mpsc, RwLock, Semaphore};
 use tokio::time;
 use tracing::{debug, error, info, info_span, instrument, warn, Instrument, Span};
 
@@ -36,7 +36,8 @@ type Nonce = protocol::Digest; // Also called `session_key`
 const TCP_POOL_SIZE: usize = 8; // The number of cached connections for TCP servies
 const UDP_POOL_SIZE: usize = 2; // The number of cached connections for UDP services
 const CHAN_SIZE: usize = 2048; // The capacity of various chans
-const HANDSHAKE_TIMEOUT: u64 = 5; // Timeout for transport handshake
+const HANDSHAKE_TIMEOUT: u64 = 5; // Timeout for transport handshake, hello and auth
+const MAX_HANDSHAKING_CONNECTIONS: usize = 1024; // The number of connections handshaking at once
 
 /// A change in the services run by `run_server_with_visitor_queue`
 #[derive(Debug)]
@@ -215,6 +216,9 @@ impl<T: 'static + Transport> Server<T> {
             ..Default::default()
         };
 
+        // Bound the connections that are handshaking at once
+        let handshakes = Arc::new(Semaphore::new(MAX_HANDSHAKING_CONNECTIONS));
+
         // Wait for connections and shutdown signals
         let mut update_closed = false;
         loop {
@@ -243,29 +247,33 @@ impl<T: 'static + Transport> Server<T> {
                         Ok((conn, addr)) => {
                             backoff.reset();
 
-                            // Do transport handshake with a timeout
-                            match time::timeout(Duration::from_secs(HANDSHAKE_TIMEOUT), self.transport.handshake(conn)).await {
-                                Ok(conn) => {
-                                    match conn.with_context(|| "Failed to do transport handshake") {
-                                        Ok(conn) => {
-                                            let services = self.services.clone();
-                                            let control_channels = self.control_channels.clone();
-                                            let server_config = self.config.clone();
-                                            let event_tx = self.service_event_tx.clone();
-                                            tokio::spawn(async move {
-                                                if let Err(err) = handle_connection(conn, services, control_channels, server_config, event_tx).await {
-                                                    error!("{:#}", err);
-                                                }
-                                            }.instrument(info_span!("connection", %addr)));
-                                        }, Err(e) => {
-                                            error!("{:#}", e);
-                                        }
-                                    }
-                                },
-                                Err(e) => {
-                                    error!("Transport handshake timeout: {}", e);
+                            // Close the connection if too many others are handshaking
+                            let permit = match handshakes.clone().try_acquire_owned() {
+                                Ok(permit) => permit,
+                                Err(_) => {
+                                    warn!("Too many connections handshaking. Closing the connection from {}", addr);
+                                    continue;
                                 }
-                            }
+                            };
+
+                            // Do transport handshake and the hello, with a timeout
+                            let transport = self.transport.clone();
+                            let services = self.services.clone();
+                            let control_channels = self.control_channels.clone();
+                            let server_config = self.config.clone();
+                            let event_tx = self.service_event_tx.clone();
+                            tokio::spawn(async move {
+                                let _permit = permit;
+                                let handshake = async {
+                                    let conn = transport.handshake(conn).await.with_context(|| "Failed to do transport handshake")?;
+                                    handle_connection(conn, services, control_channels, server_config, event_tx).await
+                                };
+                                match time::timeout(Duration::from_secs(HANDSHAKE_TIMEOUT), handshake).await {
+                                    Ok(Ok(())) => {}
+                                    Ok(Err(err)) => error!("{:#}", err),
+                                    Err(e) => error!("Handshake timeout: {}", e),
+                                }
+                            }.instrument(info_span!("connection", %addr)));
                         }
                     }
                 },
